@@ -32,7 +32,7 @@ use std::{
     fmt::{self, Debug, Display, Formatter, Write as FmtWrite},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
-use timesince::SecondsSinceEpoch;
+use timesince::{CivilTime, SecondsSinceEpoch};
 
 /**
 Size in bytes of one [TextElement]: a tag plus an 8-byte payload. Every
@@ -947,23 +947,11 @@ fn split_url(text: &str) -> Option<(Vec<&str>, Option<Vec<&str>>)> {
     Some((parts, query.map(|q| q.split('&').collect())))
 }
 
-/// Days since 1970-01-01 of a proleptic Gregorian date (Howard Hinnant's
-/// `days_from_civil`); the date need not be valid, it is normalized.
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y: i64 = if m <= 2 { y - 1 } else { y };
-    let era: i64 = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe: u64 = (y - era * 400) as u64; // [0, 399]
-    let mp: u64 = u64::from((m + 9) % 12); // March is 0
-    let doy: u64 = (153 * mp + 2) / 5 + u64::from(d) - 1;
-    let doe: u64 = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe as i64 - 719_468
-}
-
-/// Seconds since the Unix epoch of a UTC date and time; `None` before 1970.
+/// Seconds since the Unix epoch of a UTC date and time; `None` before 1970,
+/// and for a date no calendar has or a time no clock shows.
 fn epoch_seconds(y: i16, m: u8, d: u8, h: u8, min: u8, s: u8) -> Option<u64> {
-    let days: i64 = days_from_civil(i64::from(y), u32::from(m), u32::from(d));
-    let secs: i64 = days * 86_400 + i64::from(h) * 3600 + i64::from(min) * 60 + i64::from(s);
-    u64::try_from(secs).ok()
+    let at: CivilTime = CivilTime::from_ymd_hms(i64::from(y), m, d, h, min, s)?;
+    u64::try_from(at.unix_secs()).ok()
 }
 
 /// What a [Recognizer] made of a text piece: either a finished value with
@@ -1868,13 +1856,16 @@ mod tests {
     }
 
     #[test]
-    fn test_days_from_civil() {
-        assert_eq!(days_from_civil(1970, 1, 1), 0);
-        assert_eq!(days_from_civil(1969, 12, 31), -1);
-        assert_eq!(days_from_civil(2000, 3, 1), 11_017);
-        assert_eq!(days_from_civil(2026, 11, 1), 20_758);
-        assert_eq!(days_from_civil(1600, 1, 1), -135_140);
+    fn test_epoch_seconds() {
+        assert_eq!(epoch_seconds(1970, 1, 1, 0, 0, 0), Some(0));
+        assert_eq!(epoch_seconds(2000, 3, 1, 0, 0, 0), Some(11_017 * 86_400));
+        assert_eq!(epoch_seconds(2026, 11, 1, 0, 0, 0), Some(20_758 * 86_400));
         assert_eq!(epoch_seconds(2026, 11, 1, 7, 5, 0), Some(1_793_516_700));
+        // before the epoch
         assert_eq!(epoch_seconds(1969, 12, 31, 23, 59, 59), None);
+        assert_eq!(epoch_seconds(1600, 1, 1, 0, 0, 0), None);
+        // no such date, no such time
+        assert_eq!(epoch_seconds(2026, 2, 31, 0, 0, 0), None);
+        assert_eq!(epoch_seconds(2026, 11, 1, 24, 0, 0), None);
     }
 }

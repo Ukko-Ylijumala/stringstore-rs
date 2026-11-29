@@ -45,8 +45,10 @@ optional = true
 [dependencies.custom_xxh3]
 git = "https://github.com/Ukko-Ylijumala/custom_xxh3"
 
+# 0.3.5: CivilTime
 [dependencies.timesince]
 git = "https://github.com/Ukko-Ylijumala/timesince-rs"
+version = "0.3.5"
 optional = true
 
 [dependencies.miniutils]
