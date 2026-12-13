@@ -54,7 +54,7 @@ Four dependencies are git-pinned to forks under `Ukko-Ylijumala`:
 - `miniutils` — `normalize_path`, used by `store_path`.
 - `size-of` (fork) — replaces the upstream crate to work around Rust 1.89+ compiler error E0570. Only pulled in when the `size_of` feature is enabled.
 
-The `xxh128` feature (off by default) switches the index key `HashKey` from `u64` to `u128` and compiles out the duplicate-insert content check (`verify_hit`, `collision_panic`); every hashing site goes through `hash_key`, so the two builds differ only there. Doubles the index map's per-entry footprint, which is why it is opt-in. See `doc/design/storage-architecture.md`.
+The `xxh128` feature (off by default) switches the index key `HashKey` from `u64` to `u128` and compiles out the content check of a hash hit (in `find` and `insert_locked`) together with the `spill` table that holds colliding strings; every hashing site goes through `hash_key`, so the two builds differ only there. Doubles the index map's per-entry footprint, which is why it is opt-in. See `doc/design/storage-architecture.md`.
 
 The `structured` feature (on by default) compiles `src/structured.rs`, the structured-text data model, and with it the `timesince` dependency. `--no-default-features` leaves a plain string store.
 

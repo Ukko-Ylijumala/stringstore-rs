@@ -7,6 +7,10 @@ use xxhash_rust::xxh3::xxh3_128;
 use dashmap::{mapref::entry::Entry, DashMap};
 use miniutils::normalize_path;
 use parking_lot::Mutex;
+#[cfg(not(feature = "xxh128"))]
+use parking_lot::RwLock;
+#[cfg(not(feature = "xxh128"))]
+use std::{borrow::Borrow, collections::HashMap};
 use std::{
     alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout},
     cmp::Ordering,
@@ -71,11 +75,12 @@ The index key: an xxh3 digest of the string bytes.
 
 64 bits by default, which is the memory-efficient choice: a hash hit is
 verified against the stored contents (one lock-free slot read + one
-compare on the duplicate-insert path) so a collision panics instead of
-corrupting indices. The `xxh128` feature widens the key to 128 bits, which
-makes a collision negligible enough (~n²/2¹²⁹) that the verification is
-skipped and duplicate inserts never read the stored string — at the cost
-of doubling the per-entry footprint of the index map. See
+compare), and a string whose key is already taken by a different string
+is kept in the store's small `spill` table instead, so a collision costs
+a second lookup and nothing else. The `xxh128` feature widens the key to
+128 bits, which makes a collision negligible enough (~n²/2¹²⁹) that the
+verification is skipped and no lookup reads the stored string — at the
+cost of doubling the per-entry footprint of the index map. See
 `doc/design/storage-architecture.md`.
 */
 #[cfg(not(feature = "xxh128"))]
@@ -207,6 +212,14 @@ struct StoreInner {
     /// one pointer per user string, readable without the lock
     slots: SlotTable,
     index: DashMap<HashKey, u32, PreHashed>,
+    /**
+    The strings whose index key was already taken by a different string
+    when they arrived (a 64-bit xxh3 collision), by content. Empty in
+    practice; consulted only after an `index` hit whose stored string is
+    not the one asked for. Written under the `store` mutex.
+    */
+    #[cfg(not(feature = "xxh128"))]
+    spill: RwLock<HashMap<Spilled, u32>>,
     ascii: Vec<Box<str>>,
     /// public length: strings whose slot is written, incl. the ISO-8859-1 range
     len: AtomicU32,
@@ -267,6 +280,56 @@ impl BuildHasher for PreHashed {
 #[cfg(feature = "size_of")]
 impl SizeOf for PreHashed {
     fn size_of_children(&self, _context: &mut Context) {}
+}
+
+/**
+Key of the `spill` table: a string in the arena, hashed and compared by
+its contents (so the table is looked up with a plain `&str`). The table
+uses std's randomly keyed SipHash: these are the strings somebody may have
+crafted to collide under xxh3, and they must not be able to collide here.
+*/
+#[cfg(not(feature = "xxh128"))]
+struct Spilled(*const str);
+
+#[cfg(not(feature = "xxh128"))]
+impl Spilled {
+    #[inline]
+    fn as_str(&self) -> &str {
+        // SAFETY: points at arena bytes, which are written before the key
+        // is built and freed only with the store that owns this table
+        unsafe { &*self.0 }
+    }
+}
+
+// SAFETY: the pointee is immutable string bytes owned by the same
+// `StoreInner`; see `StrArena`'s own impls.
+#[cfg(not(feature = "xxh128"))]
+unsafe impl Send for Spilled {}
+#[cfg(not(feature = "xxh128"))]
+unsafe impl Sync for Spilled {}
+
+#[cfg(not(feature = "xxh128"))]
+impl Hash for Spilled {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state)
+    }
+}
+
+#[cfg(not(feature = "xxh128"))]
+impl PartialEq for Spilled {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+#[cfg(not(feature = "xxh128"))]
+impl Eq for Spilled {}
+
+#[cfg(not(feature = "xxh128"))]
+impl Borrow<str> for Spilled {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
 }
 
 /**
@@ -619,6 +682,8 @@ impl UniqueStrStore {
             store: Mutex::new(StrArena::new(chunk_size)),
             slots: SlotTable::with_capacity(capacity),
             index: DashMap::with_capacity_and_hasher(capacity, PreHashed::default()),
+            #[cfg(not(feature = "xxh128"))]
+            spill: RwLock::new(HashMap::new()),
             ascii: latin1,
             len: AtomicU32::new(LATIN1_NUM),
         }))
@@ -650,11 +715,11 @@ impl UniqueStrStore {
     /**
     Whether we already have this string slice stored.
 
-    NOTE: this is a pure hash lookup (no content comparison, no locking),
-    so a never-inserted string whose xxh3 hash collides with a stored one
-    yields a false positive. `insert` does verify contents (with 64-bit
-    keys; see [HashKey]) — `doc/design/storage-architecture.md` has the
-    collision policy.
+    A hash hit is compared against the stored string (one lock-free slot
+    read), so the answer is about `s` itself and never about another
+    string with the same xxh3 hash. With the `xxh128` feature the hash is
+    trusted and nothing is compared; see [HashKey] and
+    `doc/design/storage-architecture.md` for the collision policy.
     */
     #[inline]
     pub fn contains(&self, s: &str) -> bool {
@@ -668,15 +733,14 @@ impl UniqueStrStore {
             return true;
         }
 
-        self.0.index.contains_key(&hash_key(s.as_bytes()))
+        self.find(s, hash_key(s.as_bytes())).is_some()
     }
 
     /**
     Get the index of a stored string slice by its content, if it exists.
 
-    NOTE: like `contains`, this is a pure hash lookup — an xxh3 collision
-    with a stored string returns that string's index instead of `None`.
-    `insert` is the verified path (with 64-bit keys; see [HashKey]).
+    Like `contains`, verified against the stored string (unless built
+    with the `xxh128` feature): the index returned is that of `s`.
     */
     pub fn idx(&self, s: &str) -> Option<u32> {
         if s.is_empty() {
@@ -689,9 +753,44 @@ impl UniqueStrStore {
             }
         }
 
-        self.0.index
-            .get(&hash_key(s.as_bytes()))
-            .map(|r| r.value() + LATIN1_NUM)
+        self.find(s, hash_key(s.as_bytes())).map(|internal| internal + LATIN1_NUM)
+    }
+
+    /**
+    The internal index of the stored string `s`, whose index key is `key`.
+    Takes no lock unless the key's entry belongs to a different string.
+
+    NOTE: the index is copied out of the DashMap guard before the slot is
+    read, so no shard guard is held while `slot` might wait for an
+    in-flight copy.
+    */
+    #[inline]
+    fn find(&self, s: &str, key: HashKey) -> Option<u32> {
+        let internal: u32 = self.0.index.get(&key).map(|r| *r.value())?;
+        /*
+        64-bit keys: verify the hit against the stored string, read
+        without any lock. 128-bit keys (`xxh128`): the hash is trusted
+        and the slot is not read at all.
+        */
+        #[cfg(not(feature = "xxh128"))]
+        if self.slot(internal) != s {
+            return self.find_spilled(s);
+        }
+        let _ = s;
+        Some(internal)
+    }
+
+    /**
+    `find` for a string whose index key belongs to a different stored
+    string: a 64-bit collision, so `s` is in the spill table or not stored.
+    A spilled entry is published after its slot is written, so the index
+    found here is always readable.
+    */
+    #[cfg(not(feature = "xxh128"))]
+    #[cold]
+    #[inline(never)]
+    fn find_spilled(&self, s: &str) -> Option<u32> {
+        self.0.spill.read().get(s).copied()
     }
 
     /// Get a reference to a stored string slice by its index, if it exists.
@@ -923,24 +1022,53 @@ impl UniqueStrStore {
                 Ok(idx + LATIN1_NUM)
             }
             Entry::Occupied(hit) => {
-                // someone else interned this hash first: make sure it is
-                // actually the same string and not a hash collision
+                // this hash is interned: by someone else who got here first
+                // with the same string, or by a different string (a collision)
                 let indexed: u32 = *hit.get();
                 drop(hit);
                 #[cfg(not(feature = "xxh128"))]
-                verify_hit(self.slot(indexed), indexed, s);
+                if self.slot(indexed) != s {
+                    return Ok(self.insert_spilled(arena, idx, s) + LATIN1_NUM);
+                }
                 Ok(indexed + LATIN1_NUM)
             }
         }
     }
 
-    /// Copy `s` into the arena, write slot `idx`, and release `len` past it.
+    /**
+    The insert of a string whose index key belongs to a different stored
+    string, by a caller holding the store mutex with slot `idx` reserved
+    (`insert_locked`). Returns the internal index of `s`: an earlier
+    spilled copy, or `idx`, now written.
+
+    Here the copy comes first and the entry last, so a reader never meets
+    a spilled index in flight. The table's room is reserved before the
+    slot is written: nothing after `write_slot` can fail, so no string is
+    ever stored without a way to find it.
+    */
+    #[cfg(not(feature = "xxh128"))]
+    #[cold]
+    #[inline(never)]
+    fn insert_spilled(&self, arena: &mut StrArena, idx: u32, s: &str) -> u32 {
+        let mut spill = self.0.spill.write();
+        if let Some(&found) = spill.get(s) {
+            return found;
+        }
+        spill.reserve(1);
+        let ptr: *const str = self.write_slot(arena, idx, s);
+        spill.insert(Spilled(ptr), idx);
+        idx
+    }
+
+    /// Copy `s` into the arena, write slot `idx`, and release `len` past
+    /// it. Returns the pointer to the copy.
     #[inline]
-    fn write_slot(&self, arena: &mut StrArena, idx: u32, s: &str) {
+    fn write_slot(&self, arena: &mut StrArena, idx: u32, s: &str) -> *const str {
         let ptr: *const str = arena.push(s);
         // SAFETY: mutex held by our caller, `ensure(idx)` ran, slot is fresh
         unsafe { self.0.slots.write(idx, ptr) };
         self.0.len.store(idx + LATIN1_NUM + 1, AtomicOrdering::Release);
+        ptr
     }
 
     /// Core insert logic shared by `insert` and `try_insert`. Borrows only —
@@ -969,23 +1097,12 @@ impl UniqueStrStore {
             }
         }
 
-        /*
-        For non-ASCII or multi-character strings. NOTE: copy the index
-        out of the DashMap guard before reading the slot, so no shard
-        guard is held while `slot` might wait for an in-flight copy.
-        */
+        // for non-ASCII or multi-character strings
         let key: HashKey = hash_key(s.as_bytes());
-        if let Some(internal) = self.0.index.get(&key).map(|r| *r.value()) {
-            /*
-            64-bit keys: verify the hit against the stored string, read
-            without any lock. 128-bit keys (`xxh128`): the hash is trusted
-            and the slot is not read at all.
-            */
-            #[cfg(not(feature = "xxh128"))]
-            verify_hit(self.slot(internal), internal, s);
-            return Resolved::Found(internal + LATIN1_NUM);
+        match self.find(s, key) {
+            Some(internal) => Resolved::Found(internal + LATIN1_NUM),
+            None => Resolved::Missing(key),
         }
-        Resolved::Missing(key)
     }
 
     /**
@@ -993,9 +1110,10 @@ impl UniqueStrStore {
     Returns the index in either case.
 
     On a hash hit the existing string's contents are compared against `s`;
-    a mismatch means a genuine xxh3 collision, which the hash-keyed index
-    cannot represent, and results in a panic. With the `xxh128` feature the
-    key is 128 bits wide and the comparison is skipped; see [HashKey] and
+    a mismatch means a genuine xxh3 collision, and `s` is then stored like
+    any other string, findable through a side table instead of the hash
+    index. With the `xxh128` feature the key is 128 bits wide and the
+    comparison is skipped; see [HashKey] and
     `doc/design/storage-architecture.md` for the collision policy.
 
     Panics when the store is full (the u32 index space is exhausted) —
@@ -1013,11 +1131,8 @@ impl UniqueStrStore {
 
     /**
     Like `insert`, but returns [StringStoreError::StoreFull] instead of
-    panicking when the u32 index space is exhausted.
-
-    NOTE: a genuine hash collision (64-bit keys) still panics — it signals
-    that the store cannot represent the string at all, which no caller can
-    meaningfully recover from. See `doc/design/storage-architecture.md`.
+    panicking when the u32 index space is exhausted. That is the only
+    error: a hash collision is not one, see `insert`.
     */
     pub fn try_insert<T>(&self, s: T) -> StringStoreResult<u32>
     where
@@ -1044,9 +1159,8 @@ impl UniqueStrStore {
     rest of the batch, and so may other writers. Keep batches moderate
     (tens to a few hundred strings).
 
-    Panics when the store is full, and on a genuine hash collision (64-bit
-    keys), like `insert`. See `try_insert_many` for a non-panicking
-    alternative to the former.
+    Panics when the store is full, like `insert`. See `try_insert_many`
+    for a non-panicking alternative.
     */
     pub fn insert_many<T>(&self, strs: &[T]) -> Vec<u32>
     where
@@ -1104,7 +1218,7 @@ impl UniqueStrStore {
         T: AsRef<str>,
     {
         /*
-        Delegating to `insert` gets us the collision check for free and
+        Delegating to `insert` gets us the content check for free and
         avoids the previous contains() -> insert_unchecked() -> get_ref()
         dance (which cloned the string and skipped verification when the
         hash was already present).
@@ -1334,9 +1448,18 @@ impl UniqueStrStore {
         let l_store: usize = len - LATIN1_NUM as usize;
         let mut errs: Vec<String> = Vec::new();
 
+        // every stored string is in the index or, its key taken, in the spill
+        #[cfg(not(feature = "xxh128"))]
+        let spill = self.0.spill.read();
+        #[cfg(not(feature = "xxh128"))]
+        let l_spill: usize = spill.len();
+        #[cfg(feature = "xxh128")]
+        let l_spill: usize = 0;
         let l_index: usize = self.0.index.len();
-        if l_store != l_index {
-            errs.push(format!("stored strings ({l_store}) != index.len() ({l_index})"));
+        if l_store != l_index + l_spill {
+            errs.push(format!(
+                "stored strings ({l_store}) != index.len() ({l_index}) + spilled ({l_spill})"
+            ));
         };
 
         // a slot by internal index, or None past the stored length
@@ -1351,6 +1474,12 @@ impl UniqueStrStore {
             let key: HashKey = hash_key(s.as_bytes());
             match self.0.index.get(&key).map(|r| *r.value()) {
                 None => errs.push(format!("missing hash: 0x{key:x} (str_id: {sid}, str: '{s}')")),
+                // the key belongs to a different string: this one was spilled
+                #[cfg(not(feature = "xxh128"))]
+                Some(found)
+                    if found != sid as u32
+                        && stored(found as usize).is_some_and(|other| other != s)
+                        && spill.get(s) == Some(&(sid as u32)) => {}
                 Some(found) if found != sid as u32 => {
                     // a corrupt index value may also be out of bounds; this
                     // must be reported, not panic the validation itself
@@ -1378,6 +1507,19 @@ impl UniqueStrStore {
                 errs.push(format!(
                     "hash mismatch for '{s}' (stored: 0x{key:x}, calculated: 0x{csum:x})"
                 ));
+            }
+        }
+
+        // Check that each spilled string is the one in its slot.
+        #[cfg(not(feature = "xxh128"))]
+        for (key, sid) in spill.iter() {
+            match stored(*sid as usize) {
+                Some(s) if ptr::eq(s, key.0) => {}
+                Some(s) => errs.push(format!(
+                    "spilled '{}' -> {sid}, which holds '{s}'",
+                    key.as_str()
+                )),
+                None => errs.push(format!("spilled index out of bounds: {sid} >= {l_store}")),
             }
         }
 
@@ -1419,6 +1561,20 @@ impl SizeOf for UniqueStrStore {
         };
 
         self.0.index.hasher().size_of_children(context);
+
+        #[cfg(not(feature = "xxh128"))]
+        {
+            let spill = self.0.spill.read();
+            if spill.capacity() > 0 {
+                // fat pointer + value, padded, + hashbrown's control byte
+                let entry: usize = size_of::<(Spilled, u32)>() + 1;
+                let used: usize = entry * spill.len();
+                context
+                    .add(used)
+                    .add_excess(entry * spill.capacity() - used)
+                    .add_distinct_allocation();
+            }
+        }
     }
 }
 
@@ -1707,37 +1863,6 @@ fn hash_key(bytes: &[u8]) -> HashKey {
 }
 
 /**
-Confirm that the store slot a hash lookup returned really holds `s`.
-With 64-bit keys a hit may be a genuine collision, which the hash-keyed
-index cannot represent, so a mismatch panics. Not compiled with the
-`xxh128` feature: there the hash is trusted, which is exactly what makes
-the duplicate-insert path lock-free.
-*/
-#[cfg(not(feature = "xxh128"))]
-#[inline]
-fn verify_hit(stored: &str, internal: u32, s: &str) {
-    if stored != s {
-        collision_panic(stored, s, internal);
-    }
-}
-
-/**
-A genuine xxh3 collision between two distinct strings. The index is keyed
-by hash alone, so the store cannot represent both — and silently returning
-the other string's index would corrupt every downstream user.
-*/
-#[cfg(not(feature = "xxh128"))]
-#[cold]
-#[inline(never)]
-fn collision_panic(stored: &str, new: &str, internal: u32) -> ! {
-    panic!(
-        "xxh3 hash collision: new string '{new}' hashes identically to stored \
-         string '{stored}' (internal index {internal}); UniqueStrStore cannot \
-         represent both"
-    );
-}
-
-/**
 Check whether a string consists of exactly one ISO-8859-1 codepoint,
 and if so, return it. Otherwise (incl. empty string), return None.
 Note: codepoints 128-255 are *two* bytes in UTF-8, so callers must not
@@ -1850,6 +1975,10 @@ mod tests {
     const HELLO: &str = "Hello, world!";
     const CONC_S_NUM: usize = 100_000;
     const CONC_T_NUM: usize = 10;
+    /// Two strings with the same `custom_xxh3::hash_bytes` digest
+    /// (0xbcb713231ec2795e), from a birthday search over 16-digit hex names.
+    #[cfg(not(feature = "xxh128"))]
+    const COLLIDING: [&str; 2] = ["3403b6f9a0b482d8", "b4ddc43c1fea5cee"];
 
     #[test]
     fn test_latin1_two_byte_chars() {
@@ -2556,5 +2685,74 @@ mod tests {
 
         let err = StringStoreError::delimiter("Empty delimiter");
         assert_eq!(format!("{err:?}"), r#"InvalidDelimiter("Empty delimiter")"#);
+    }
+
+    /**
+    Two distinct strings with one 64-bit index key are two strings: both
+    are stored, each lookup answers for the string it was given, and the
+    one that came second is found again on a repeated insert.
+    */
+    #[cfg(not(feature = "xxh128"))]
+    #[test]
+    fn test_colliding_strings_are_both_stored() {
+        let [a, b] = COLLIDING;
+        assert_eq!(hash_key(a.as_bytes()), hash_key(b.as_bytes()), "the pair no longer collides");
+
+        for (first, second) in [(a, b), (b, a)] {
+            let store: UniqueStrStore = UniqueStrStore::new();
+            let i_first: u32 = store.insert(first);
+            assert!(!store.contains(second), "'{second}' was never inserted");
+            assert_eq!(store.idx(second), None);
+            assert!(store.get_ref(second).is_none());
+
+            let i_second: u32 = store.try_insert(second).expect("a collision is not an error");
+            assert_ne!(i_first, i_second);
+            assert_eq!(store.len(), LATIN1_NUM as usize + 2);
+            for (s, idx) in [(first, i_first), (second, i_second)] {
+                assert_eq!(store.get(idx).unwrap(), s);
+                assert_eq!(store.idx(s), Some(idx));
+                assert!(store.contains(s));
+                assert_eq!(store.insert(s), idx, "a repeated insert finds '{s}'");
+                assert_eq!(store.get_ref(s).unwrap().as_ref(), s);
+            }
+            assert_eq!(store.insert_many(&[second, first, second]), [i_second, i_first, i_second]);
+            assert_eq!(store.len(), LATIN1_NUM as usize + 2);
+            store.validate_contents().expect("a spilled string is consistent");
+        }
+
+        // one batch, both new: the second spills under the same lock hold
+        let store: UniqueStrStore = UniqueStrStore::new();
+        let got: Vec<u32> = store.insert_many(&[a, b, "other", b, a]);
+        assert_eq!(got, [LATIN1_NUM, LATIN1_NUM + 1, LATIN1_NUM + 2, LATIN1_NUM + 1, LATIN1_NUM]);
+        assert_eq!(store.reconstruct(&got[..2], store.idx("/").unwrap()).unwrap(), format!("{a}/{b}"));
+        store.validate_contents().expect("a spilled string is consistent");
+    }
+
+    /// Threads racing to intern a colliding pair agree on two indices.
+    #[cfg(not(feature = "xxh128"))]
+    #[test]
+    fn test_colliding_strings_under_contention() {
+        let rounds: usize = if cfg!(miri) { 4 } else { 200 };
+        for _ in 0..rounds {
+            let store: UniqueStrStore = UniqueStrStore::new();
+            let threads: Vec<_> = (0..8)
+                .map(|t: usize| {
+                    let store = store.clone();
+                    thread::spawn(move || {
+                        let mine: [&str; 2] = if t.is_multiple_of(2) { COLLIDING } else { [COLLIDING[1], COLLIDING[0]] };
+                        let got: Vec<u32> = mine.iter().map(|s| store.insert(s)).collect();
+                        for (s, idx) in mine.iter().zip(&got) {
+                            assert_eq!(store.get(*idx).unwrap(), *s);
+                            assert_eq!(store.idx(s), Some(*idx));
+                        }
+                    })
+                })
+                .collect();
+            for t in threads {
+                t.join().unwrap();
+            }
+            assert_eq!(store.len(), LATIN1_NUM as usize + 2);
+            store.validate_contents().expect("a spilled string is consistent");
+        }
     }
 }
