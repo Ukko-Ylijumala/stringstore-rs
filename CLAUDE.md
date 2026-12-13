@@ -10,7 +10,7 @@ Standard Cargo workflow. The crate is `publish = false` and intended for consump
 - Run all tests: `cargo test`
 - Run a single test: `cargo test test_concurrent_inserts` (the `CONC_S_NUM = 100_000` constant makes the concurrency tests the slow ones)
 - Test with the optional memory-accounting feature: `cargo test --features size_of`
-- Test with 128-bit index keys: `cargo test --features xxh128` (the full matrix is `""`, `xxh128`, `size_of`, `xxh128,size_of`, each with and without `--no-default-features`, which drops the `structured` module; clippy the same way)
+- Test with 128-bit index keys: `cargo test --features xxh128`; with stored collisions: `cargo test --features spill` (the full matrix is `""`, `xxh128`, `spill`, `size_of`, `xxh128,size_of`, `spill,size_of`, each with and without `--no-default-features`, which drops the `structured` module; clippy the same way. `spill` and `xxh128` together are a `compile_error!`, so `--all-features` does not build)
 - Lint: `cargo clippy --all-targets`
 - Unsafe check: `cargo +nightly miri test -- --skip test_concurrent_inserts --skip test_competing_inserts` (needs the nightly `miri` component; slow). Required after touching `StrArena`, `SlotTable`, or the insert or read paths; see `doc/design/unsafe-pointers.md`.
 
@@ -54,7 +54,9 @@ Four dependencies are git-pinned to forks under `Ukko-Ylijumala`:
 - `miniutils` — `normalize_path`, used by `store_path`.
 - `size-of` (fork) — replaces the upstream crate to work around Rust 1.89+ compiler error E0570. Only pulled in when the `size_of` feature is enabled.
 
-The `xxh128` feature (off by default) switches the index key `HashKey` from `u64` to `u128` and compiles out the content check of a hash hit (in `find` and `insert_locked`) together with the `spill` table that holds colliding strings; every hashing site goes through `hash_key`, so the two builds differ only there. Doubles the index map's per-entry footprint, which is why it is opt-in. See `doc/design/storage-architecture.md`.
+The `xxh128` feature (off by default) switches the index key `HashKey` from `u64` to `u128` and compiles out the duplicate-insert content check (`verify_hit`, `collision_panic`); every hashing site goes through `hash_key`, so the two builds differ only there. Doubles the index map's per-entry footprint, which is why it is opt-in. See `doc/design/storage-architecture.md`.
+
+The `spill` feature (off by default, mutually exclusive with `xxh128`) keeps 64-bit keys but makes a collision representable: `find` compares the stored string of every hash hit, and a string whose key belongs to a different string is stored normally and entered into the `spill` side table (`Spilled`, `find_spilled`, `insert_spilled`) instead of panicking. `verify_hit` / `collision_panic` are compiled only when neither feature is on. It makes `contains` / `idx` read the stored string, which is why it is opt-in. The collision tests use a real colliding pair (`COLLIDING`); they depend on `custom_xxh3`'s secret staying what it is.
 
 The `structured` feature (on by default) compiles `src/structured.rs`, the structured-text data model, and with it the `timesince` dependency. `--no-default-features` leaves a plain string store.
 

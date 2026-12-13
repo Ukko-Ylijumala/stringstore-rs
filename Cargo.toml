@@ -21,6 +21,12 @@ size_of = ["dep:size-of"]
 # 128-bit xxh3 index keys: duplicate inserts skip the content check, at
 # twice the per-entry index footprint. See `HashKey`.
 xxh128 = ["dep:xxhash-rust"]
+# 64-bit keys, but two strings with one key are both stored (in a side
+# table) instead of panicking the insert, and `contains` / `idx` compare
+# contents. For stores fed strings an outsider can choose; costs a read of
+# the stored string per lookup hit. Mutually exclusive with `xxh128`. See
+# `HashKey`.
+spill = []
 # The structured-text data model (and, later, its parser): `src/structured.rs`.
 # Pulls in `timesince`. See `doc/design/structured-text.md`.
 structured = ["dep:timesince"]

@@ -7,7 +7,7 @@
 - `store`: `parking_lot::Mutex<StrArena>` — the arena chunks that hold the string bytes. Taken only by inserts and by whole-store walks (`Debug`, `validate_contents`, `SizeOf`). No read takes it, except the rare wait for an in-flight copy described below.
 - `slots`: `SlotTable` — one `*const str` per user string, in fixed segments of doubling size (`32 << k` slots in segment `k`) that are never moved or freed while the store lives. Written only by the mutex holder, read by anyone without locking.
 - `index`: `dashmap::DashMap<HashKey, u32, PreHashed>` — internally sharded, lock-free for non-conflicting keys. `PreHashed` is an identity hasher (the keys are xxh3 digests already; see `storage-architecture.md`).
-- `spill`: `parking_lot::RwLock<HashMap<Spilled, u32>>` (64-bit keys only) — the strings whose index key is held by a different string; see "Hash keys, string identity and the collision policy" in `storage-architecture.md`. Written only by the mutex holder, read only after an `index` hit that failed the content compare, so a store without collisions never touches the lock.
+- `spill`: `parking_lot::RwLock<HashMap<Spilled, u32>>` (`spill` feature only) — the strings whose index key is held by a different string; see "The `spill` feature" in `storage-architecture.md`. Written only by the mutex holder, read only after an `index` hit that failed the content compare, so a store without collisions never touches the lock.
 - `len`: `std::sync::atomic::AtomicU32` — the public length, and the publication point for slots. The mutex holder writes a slot, then stores `len` past it with `Release`; a reader loads `len` with `Acquire` before it reads a slot below it. Only the mutex holder writes `len`, so it is a plain `store`, not a read-modify-write.
 - `ascii`: no synchronization — built once at construction, never mutated.
 
@@ -20,13 +20,10 @@ The invariant these uphold together — every entry in `index` points to a slot 
 For non-ASCII content the read path is:
 
 ```text
-hash_bytes(s) ── DashMap::get ──► miss ──► None
-                                  hit  ──► read the slot (no lock), compare contents:
-                                             equal    ──► Some(u32 internal index)
-                                             mismatch ──► spill.read().get(s)
+hash_bytes(s) ── DashMap::get ──► Option<u32 internal index>
 ```
 
-A hit is compared against the stored string, so the answer is about `s` and not about another string with its hash. The slot read may wait out an in-flight copy, as in the insert fast path. With the `xxh128` feature the DashMap value alone answers, and no slot is read.
+The DashMap value alone answers "does this string exist?" and "what is its index?"; no slot is read. With the `spill` feature a hit is compared against the stored string (a slot read, which may wait out an in-flight copy as in the insert fast path), and on a mismatch the answer is `spill.read().get(s)`.
 
 ### Index lookup: `get`, `borrow_str`, `reconstruct`, `StoredStr`
 
@@ -67,8 +64,7 @@ A reader never reads an unwritten slot and never gets `IndexOutOfBounds` for an 
                        └─── index.get(&key) hit? ──► read the slot (no lock),     (fast path)
                        │         compare contents:
                        │           equal    ──► return existing index
-                       │           mismatch ──► in the spill? return that index,
-                       │                        else fall through to the miss path
+                       │           mismatch ──► collision_panic
                        │         (`xxh128` feature: no slot read, no compare —
                        │          return the index straight away)
                        │
@@ -84,17 +80,9 @@ A reader never reads an unwritten slot and never gets `IndexOutOfBounds` for an 
                                                            slots.write(idx, ptr)
                                                            len.store(.., Release)    // slot now readable
                                                            return idx + LATIN1_NUM
-                                           Occupied(i) ──► compare slot i vs s       // lost the race,
-                                                           equal ──► return i + LATIN1_NUM   // or a collision
-                                                           mismatch ──► insert_spilled:
-                                                             spill.write()
-                                                             already there? ──► return it
-                                                             spill.reserve(1)          // may fail: nothing written yet
-                                                             ptr = arena.push(s)
-                                                             slots.write(idx, ptr)
-                                                             len.store(.., Release)
-                                                             spill.insert(ptr, idx)    // publish last
-                                                             return idx + LATIN1_NUM
+                                           Occupied(i) ──► compare slot i vs s       // lost the race —
+                                                           mismatch ──► collision_panic
+                                                           return i + LATIN1_NUM
 ```
 
 The hash is computed once (in `find_or_hash`, the lock-free first half shared by `insert`, `try_insert` and the batched inserts below) and passed into `insert_unchecked`, which takes the mutex and runs steps 2-4 as `insert_locked`. `try_insert` is the identical flow with one difference: a full store surfaces as `Err(StoreFull)` instead of a panic.
@@ -128,11 +116,28 @@ Step 4 is the atomic decision point — **not** the earlier hash lookup in the p
 
 If a refactor moves the hash-hit check inside the mutex region, the recheck still has to remain — two threads can both miss before *either* takes the mutex.
 
-Under the `xxh128` feature the compare in step 4's occupied branch and in the fast path is compiled out, and with it the spill; the `entry()` decision point is unchanged, so the race handling is identical.
+Under the `xxh128` feature the compare in step 4's occupied branch and in the fast path is compiled out (`verify_hit` does not exist); the `entry()` decision point is unchanged, so the race handling is identical.
 
-### A colliding string: copy first, publish last
+### The `spill` feature: a colliding string is copied first, published last
 
-The spilled insert runs in the opposite order to the normal one: the string is copied and `len` stored before the spill entry exists. A reader therefore never finds a spilled index in flight, and the "one index that may be in flight" rule still only concerns entries of `index`. The room for the entry is reserved before the copy, so the insert into the table cannot fail afterwards and leave a stored string that nothing leads to. Two threads that both miss a colliding string serialize on the mutex as usual; the second finds it in the spill under the write lock and returns that index.
+With `spill`, both `collision_panic` branches of the diagram above become an insert. In the fast path a mismatch looks the string up in the spill table and, if it is not there, falls through to the miss path. In step 4 the occupied branch runs `insert_spilled`:
+
+```text
+Occupied(i) ──► compare slot i vs s
+                equal    ──► return i + LATIN1_NUM
+                mismatch ──► spill.write()
+                             already there? ──► return it
+                             spill.reserve(1)          // may fail: nothing written yet
+                             ptr = arena.push(s)
+                             slots.write(idx, ptr)
+                             len.store(.., Release)
+                             spill.insert(ptr, idx)    // publish last
+                             return idx + LATIN1_NUM
+```
+
+This is the opposite order to the normal insert: the string is copied and `len` stored before the spill entry exists. A reader therefore never finds a spilled index in flight, and the "one index that may be in flight" rule still only concerns entries of `index`. The room for the entry is reserved before the copy, so the insert into the table cannot fail afterwards and leave a stored string that nothing leads to. Two threads that both miss a colliding string serialize on the mutex as usual; the second finds it in the spill under the write lock and returns that index.
+
+Lock order: **store mutex → spill lock**, taken after the shard guard of `entry()` is dropped. A reader takes the spill read lock while holding nothing else, and a spilled index never needs the wait on the mutex. Do not publish a spill entry before its slot is written and `len` has passed it; readers of the spill do not wait.
 
 ### Nothing may fail between publishing and writing the slot
 
@@ -150,7 +155,7 @@ The trade-off: a benchmark in which readers busy-poll `idx` for strings a writer
 
 ### The lock-ordering rule
 
-The order is **store mutex → index shard**, and **store mutex → spill lock**: `insert_locked` runs with the mutex held and takes a shard lock in `entry()`, releases it, and only then (for a colliding string) takes the spill write lock. A reader takes the spill read lock while holding nothing else, and a spilled index never needs the wait on the mutex.
+The order is **store mutex → index shard**: `insert_locked` runs with the mutex held and takes a shard lock in `entry()`.
 
 The fast path copies the `u32` out of the DashMap guard (`self.index.get(&key).map(|r| *r.value())`) **before** reading the slot. Reading a slot can wait on the mutex (an in-flight copy); holding a shard guard during that wait inverts the order — the mutex may by then belong to the *next* insert, which could be waiting for exactly that shard — and deadlocks. Keep it that way everywhere a slot is read.
 
@@ -168,7 +173,7 @@ The losing thread:
 
 - Allocated nothing for its string (`insert<T: AsRef<str>>` only borrows the input; step 3 may have started a chunk or segment, which the next insert uses).
 - Did not copy the string, write a slot, or store `len`.
-- Compared its string against the winner's (64-bit keys only). On a mismatch it has not lost a race at all: its string collides with a different one and is stored through the spill.
+- Compared its string against the winner's (collision check; panics on mismatch — 64-bit keys only; with `spill` a mismatch is no lost race but a colliding string, which is stored).
 - Returns the *winner's* index.
 
 ## `idx()`, `len()` and `get()` agree, even mid-insert
@@ -191,5 +196,4 @@ In **debug builds** the function panics with the error list on any inconsistency
 - **Do not** start the next string of a batch before the previous one's `len` store; see "Batched inserts".
 - **Do not** add anything that can panic or otherwise unwind between `v.insert(idx)` and the `len` store. Fallible work (allocation, `Vec` growth) belongs in step 3, before the entry is published.
 - **Do not** store `len` before the slot is written, or write a slot that `len` has already passed. `len` is the only thing that makes a slot visible to lock-free readers.
-- **Do not** add a path that stores `len` without writing a slot, or writes a slot without storing `len`. The `validate_contents` check that the stored count equals `index.len()` plus the spilled count catches this, but only after the fact.
-- **Do not** publish a spill entry before its slot is written and `len` has passed it; readers of the spill do not wait.
+- **Do not** add a path that stores `len` without writing a slot, or writes a slot without storing `len`. The `validate_contents` check that the stored count equals `index.len()` (plus the spilled count, with `spill`) catches this, but only after the fact.

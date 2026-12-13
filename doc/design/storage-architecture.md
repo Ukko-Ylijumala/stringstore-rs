@@ -17,7 +17,7 @@ public index space:    0 ─────────────── 255 │ 2
 content lookup:        index: DashMap<HashKey xxh3 hash, u32 internal index, PreHashed>
                        (HashKey = u64, or u128 with the `xxh128` feature)
                        spill: RwLock<HashMap<arena str, u32 internal index>>
-                       (u64 keys only: strings whose key another string holds)
+                       (`spill` feature only: strings whose key another string holds)
 length:                len: AtomicU32  // public length, starts at 256; publishes slots
 ```
 
@@ -62,7 +62,7 @@ The constant `LATIN1_NUM = 256` is load-bearing. Any code touching indices must 
 
 Translation points to watch:
 
-- `idx()`: returns `self.find(s, key).map(|internal| internal + LATIN1_NUM)` — the DashMap (or spill) value is internal, add the offset for the public answer.
+- `idx()`: returns `self.find(s, key).map(|internal| internal + LATIN1_NUM)` — the DashMap (or, with `spill`, spill table) value is internal, add the offset for the public answer.
 - `lookup(idx)` / `get_str_ptr(idx)`: branch on `idx < LATIN1_NUM`. If yes, hit `ascii[idx]` directly. If no, read slot `idx - LATIN1_NUM`. `lookup` is the bounds-checked form (`get`, `borrow_str`, `reconstruct`), checking against `len`; `get_str_ptr` (via `slot`) is the unchecked form for callers that already hold a valid index (`get_ptr`, `StoredStr`). Neither takes a lock.
 - `insert_locked`: the looked-up `indexed` and the new `idx = len - LATIN1_NUM` are internal; both return paths add `LATIN1_NUM`.
 - `reconstruct`: `lookup` for each part; the store only grows, so an index validated in the sizing pass is still valid in the build pass.
@@ -74,32 +74,45 @@ The motivation is twofold:
 1. **Hash/lock avoidance for the common case.** Single-character ISO-8859-1 strings are extremely common in tokenized output (whitespace, punctuation, digits). Routing them through `xxh3 → DashMap → slot` would dominate the cost of trivial inserts; the `ascii` short-circuit collapses these to a direct array index.
 2. **Stable "well-known" indices.** Callers can assume `0` is always the empty string and `1..256` are the ISO-8859-1 codepoints, regardless of insertion order, without ever calling `insert`. This makes index 0 usable as a sentinel (see `splitting-and-paths.md`).
 
-## Hash keys, string identity and the collision policy
+## Hash-only identity and the collision policy
 
-The `index` DashMap is keyed by the xxh3 hash of the string bytes, so it can hold one string per key. With the default 64-bit key the odds of two stored strings sharing one by accident are ~n²/2⁶⁵, roughly 1 in 370k for a store holding 10M strings. On purpose it is cheap: the secret is a constant in a public repository, and a colliding pair of 16-character names (`3403b6f9a0b482d8` / `b4ddc43c1fea5cee`, the pair `test_colliding_strings_are_both_stored` uses) took a birthday search of 2³² hashes, seconds on a desktop. A store fed file names, log lines or anything else an outsider can write has to treat a collision as input, not as a fault.
+The `index` DashMap is keyed by the xxh3 hash of the string bytes — within the index, string identity *is* the hash. Two distinct strings colliding on the full key width cannot both be represented. With the default 64-bit key the odds are ~n²/2⁶⁵, roughly 1 in 370k for a store holding 10M strings, which is why the insert path verifies.
 
-The policy after v0.5.1 (64-bit keys, the default): **identity is the string, the hash only finds it.**
+The policy as of v0.3.9 (64-bit keys, the default):
+
+- **`insert` verifies.** On a hash hit — both in the fast path and in the lost-race branch inside `insert_locked` — the stored string's contents are compared against the incoming string. A mismatch calls `collision_panic`: a deliberate panic, because silently returning the other string's index would corrupt every downstream index vector. There is no graceful recovery within the hash-keyed index itself; the `spill` feature below adds one beside it.
+- **`contains` and `idx` do not verify.** They remain pure hash lookups (no content fetch) to keep them as cheap as possible. Consequence: for a string that was *never inserted* but collides with a stored one, `contains` returns a false positive and `idx` returns the colliding string's index. Strings that went through `insert` are unaffected — the insert-time check guarantees no two *stored* strings share a hash.
+
+Cost of the insert-side check: every duplicate `insert` reads the stored string's slot (no lock) and performs one string comparison. The new-string path is unchanged (one hash, one DashMap miss, then the insert under the mutex).
+
+That reasoning is about accidents. On purpose a collision is cheap: the secret is a constant in a public repository, and a colliding pair of 16-character names (`3403b6f9a0b482d8` / `b4ddc43c1fea5cee`, the pair the collision tests use) took a birthday search of 2³² hashes, seconds on a desktop. With the default policy, whoever can put two strings into one store can panic `insert`, `try_insert`, `insert_many` and `Parser::parse`, and make `contains` / `idx` answer for the other string. A store fed file names, log lines or anything else an outsider can write should be built with one of the two features below. They exclude each other (`compile_error!`): each is a complete answer on its own.
+
+### The `spill` feature: colliding strings are stored
+
+With `--features spill` the key stays 64 bits and **identity is the string, the hash only finds it**:
 
 - **Every lookup verifies.** `find`, which `contains`, `idx`, `get_ref` and the insert fast path all go through, compares the stored string of a hash hit against the string asked for (one lock-free slot read, one compare). Equal: that is the answer. Different: the key belongs to another string, and the answer comes from the spill table.
-- **A colliding string is spilled, not refused.** When `insert_locked` finds the key occupied by a different string, the new string is stored like any other (arena, slot, `len`) and entered into `spill`, a `HashMap` keyed by string content that maps to the internal index. It gets an ordinary index; every index-based read works on it unchanged. Up to v0.5.1 this case was a deliberate panic (`collision_panic`) in `insert`, `try_insert` and `insert_many`, and `contains` / `idx` did not verify, so they answered for the other string.
+- **A colliding string is spilled, not refused.** When `insert_locked` finds the key occupied by a different string, the new string is stored like any other (arena, slot, `len`) and entered into `spill`, a `HashMap` keyed by string content that maps to the internal index. It gets an ordinary index; every index-based read works on it unchanged. `verify_hit` and `collision_panic` are not compiled.
 - **The spill table is not attackable the same way.** It hashes with std's `RandomState` (SipHash under a per-process random key), since its entries are exactly the strings someone may have crafted. Its key type, `Spilled`, is a pointer to the string's bytes in the arena, hashed and compared by content, so the table adds no copy of the string.
-- **It costs nothing until it is used.** A spilled string's key is by construction present in `index` under another string, so the spill is consulted only after a hit that failed the compare: a miss in `index` is still a definite "not stored", and a store without collisions never takes the spill lock.
+- **The table costs nothing until it is used.** A spilled string's key is by construction present in `index` under another string, so the spill is consulted only after a hit that failed the compare: a miss in `index` is still a definite "not stored", and a store without collisions never takes the spill lock.
 
-Cost of the check: every lookup that hits reads the stored string's slot (no lock) and performs one string comparison; on a large store that is usually a cache miss into the arena, which `contains` and `idx` did not pay up to v0.5.1 (the `idx` figure in the table below predates it). The new-string path is unchanged (one hash, one DashMap miss, then the insert under the mutex).
+What it costs, and why it is off by default: `contains` and `idx` read the stored string on every hit, which on a store too large for the cache is two more cache misses (the slot, then the arena). Measured on one machine (release, 21-byte strings looked up at random, noisy): `idx` went from roughly 230-340 ns to 470-700 ns at 1M-4M strings, about what a duplicate `insert` costs, which always did this read. Inserts are unchanged, and so is the memory footprint.
 
-Keying the index by slot instead of by digest (a raw table of `u32` slots, equality against the stored bytes) would make collisions ordinary bucket neighbours and shrink the index entry from 16 to 4-8 bytes. That is a larger change, not made here; the spill table is the part of it that correctness needs.
+`validate_contents` accepts a stored string whose key leads to a different string, provided the spill table maps it to its own slot, and checks that the stored count is `index.len()` plus the spilled count.
+
+Keying the index by slot instead of by digest (a raw table of `u32` slots, equality against the stored bytes) would make collisions ordinary bucket neighbours and shrink the index entry from 16 to 4-8 bytes. That is a larger change, not made here.
 
 ### The `xxh128` feature: wider keys, no verification
 
-With `--features xxh128`, `HashKey` becomes `u128` (xxh3-128 via `xxhash_rust::xxh3::xxh3_128`, default secret) and neither the content compare in `find` and `insert_locked` nor the spill table is compiled at all: the hash is trusted. A collision would need ~2⁶⁴ work to construct, and if one ever got in, the second string would be taken for the first. The collision odds drop to ~n²/2¹²⁹ (about 10⁻²⁵ at 10M strings), and in exchange:
+With `--features xxh128`, `HashKey` becomes `u128` (xxh3-128 via `xxhash_rust::xxh3::xxh3_128`, default secret) and `verify_hit` / `collision_panic` are not compiled at all. The collision odds drop to ~n²/2¹²⁹ (about 10⁻²⁵ at 10M strings), and in exchange:
 
 - The duplicate-insert path returns straight from the DashMap: no slot read, no string compare. `insert` of an already-interned string becomes as cheap as `idx`.
 - The lost-race branch inside `insert_locked` likewise trusts the hash.
-- `contains`/`idx` do not read the stored string either; their false positives are as negligible as a collision is.
+- `contains`/`idx` false positives become equally negligible.
 
 What it costs: the index entry grows from `(u64, u32)` to `(u128, u32)`, which with alignment is 16 → 32 bytes per interned string in the map (plus hashbrown's control byte either way), and xxh3-128 is marginally slower to compute than xxh3-64. That doubling is why the feature is off by default: the 64-bit key plus verification is the memory-efficient "good enough" trade for regular use. `PreHashed` xor-folds the two halves of a 128-bit key into the 64-bit hash the map wants, so every key bit still participates in shard and bucket selection.
 
-`validate_contents` recomputes `hash_key` for every stored string under both. With 64-bit keys it also accepts a stored string whose key leads to a different string, provided the spill table maps it to its own slot, and checks that the stored count is `index.len()` plus the spilled count.
+`validate_contents` works identically under both, since it recomputes `hash_key` for every stored string.
 
 Measured on one machine (release; a store of 1M distinct 21-byte strings looked up at random, so most accesses miss the cache; new strings are 2M inserts into a pre-sized store; multi-threaded rows are aggregate throughput):
 
@@ -119,4 +132,4 @@ Up to v0.4.1 the feature bought far more under contention: with 64-bit keys ever
 
 Once a string is inserted, its public index is permanent. There is no removal, shrink, or compaction API — by design. This is what makes the unsafe pointer surface sound; see `unsafe-pointers.md`.
 
-The maximum number of *user-inserted* unique strings is `MAX_USER_STRINGS = u32::MAX - LATIN1_NUM`. The last permitted string lands at public index `u32::MAX - 1` and pushes the `u32` length counter to exactly `u32::MAX`; one more would wrap `len` to 0. `insert_locked` returns `Err(StoreFull)` if the stored count reaches that ceiling, before mutating any state. `try_insert` / `try_insert_many` surface that error to the caller; `insert` / `insert_many` panic on it. (A hash collision is not an error on either path; see the collision policy above.)
+The maximum number of *user-inserted* unique strings is `MAX_USER_STRINGS = u32::MAX - LATIN1_NUM`. The last permitted string lands at public index `u32::MAX - 1` and pushes the `u32` length counter to exactly `u32::MAX`; one more would wrap `len` to 0. `insert_locked` returns `Err(StoreFull)` if the stored count reaches that ceiling, before mutating any state. `try_insert` / `try_insert_many` surface that error to the caller; `insert` / `insert_many` panic on it. (A hash collision panics on *both* paths — it is unrepresentable, not recoverable — unless the `spill` feature is on; see the collision policy above.)
